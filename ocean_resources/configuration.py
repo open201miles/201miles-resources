@@ -23,15 +23,18 @@ from .service import HostService, decode_json, exact
 
 
 def private_bytes(path, limit=1024 * 1024):
-    if os.name == "nt":
-        raise Hold("native private-file ACL verification is not yet available on Windows")
     path = Path(path)
-    if (not path.is_absolute() or path.resolve() != path or path.is_symlink()
-            or any(p.lower().startswith("onedrive") for p in path.parts)):
+    if not path.is_absolute() or any(p.lower().startswith("onedrive") for p in path.parts):
+        raise Hold("explicit unlinked host-local private file required")
+    if os.name == "nt":
+        from .windows_private_file import read_private_file
+
+        return read_private_file(path, limit)
+    if path.resolve() != path or path.is_symlink():
         raise Hold("explicit unlinked host-local private file required")
     info = path.stat()
     if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit
-            or os.name != "nt" and (info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077)):
+            or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077):
         raise Hold("private configuration permissions or size are invalid")
     descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     with os.fdopen(descriptor, "rb") as stream:
@@ -115,6 +118,8 @@ def _validator(config):
 class ConfiguredHost:
     """One explicit host writer, controller and transport; native adapters only."""
     def __init__(self, path, source_sha256, *, model_port_factory):
+        if os.name == "nt":
+            raise Hold("native Windows private state and endpoint publication verification is unavailable")
         raw = private_bytes(path)
         if hashlib.sha256(raw).hexdigest() != source_sha256:
             raise Hold("host configuration pin changed")

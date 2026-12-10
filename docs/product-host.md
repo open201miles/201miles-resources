@@ -6,13 +6,22 @@ PIDs, profile filenames, new allocations or credentials for another client.
 `ConfiguredHost` composes the existing writer, arbiter, controller, native
 executors and service. It does not import a BACH runtime or discover jobs.
 
-The supported product configuration currently requires POSIX private files.
-Windows process fences are packaged and retain their original semantics, but
-private host/client configuration fails closed until a native ACL verifier is
-provided. The Mac path is covered by the native fixture tests. No production
+The configured product writer currently runs on POSIX. Windows supports reading
+provisioned client configuration and credentials using native private-file
+verification. Windows product writer startup remains blocked pending native
+private state-directory and endpoint publication verification. Windows process
+fences are packaged and retain their original semantics. No production
 measurements, client tokens or host configuration are shipped in this repository.
 
 ## Private configuration and service lifetime
+
+Windows client configuration and credential files must be ordinary single-link
+files on a local fixed volume with persistent ACLs. Use an absolute path without
+reparse points or alternate data streams. The process user must own the file.
+Use a DACL containing standard file access-allow entries for that user only.
+Remove inherited entries that grant access to other principals. The Windows
+reader checks ownership, DACL and file identity at the open handle before
+returning data. The reader performs no ACL changes.
 
 The host file has exactly these fields:
 
@@ -120,10 +129,8 @@ random source. Keep it with the host's private credentials under the same
 ownership, permission and link checks. The host rejects a client bearer as
 the journal key even when the bytes come from a different private file. The
 key stays private to the configured host and is never published in client
-endpoint files. POSIX private-file verification is the supported product
-provisioning path. The Windows configuration file path stays blocked pending
-native private-file ACL verification. Windows loopback tests inject an
-isolated test key directly into the controller.
+endpoint files. POSIX remains the supported product writer provisioning path.
+Windows loopback tests inject an isolated test key directly into the controller.
 
 After the native release and its audited record, the controller appends a
 MAC-authenticated, fsynced terminal receipt to its existing focus audit. A host-keyed
