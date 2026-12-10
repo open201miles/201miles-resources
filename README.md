@@ -289,3 +289,27 @@ See [the product host contract and activation guide](docs/product-host.md) for
 configuration, evidence requirements, CPU checkpoint/resume, TTL and crash
 semantics, lock order, supported platforms and deliberate limits. No live host
 profile or credential is included.
+
+### Observe one native model turn
+
+`HostClient.turn_status(grant, turn_id)` uses authenticated
+`GET /v1/focus/turn_status`. The query binds `host_id`, `authority_id`,
+`request_id`, `generation`, `socket_id`, `slot_id` and `turn_id`. The owning
+client uses the same Bearer and `X-Ocean-Client` headers as for the other focus
+operations. The response is scoped to the supplied identities and contains
+no prompt, input digest, model output or credentials. Polling this endpoint
+leaves the controller's existing periodic polling and the native operation
+untouched.
+
+| State | Evidence |
+| --- | --- |
+| `RUNNING` | Native generation for this exact turn is in flight. |
+| `RETURN_REQUESTED` | Return or cancellation is in progress. The grant remains unconfirmed as released. |
+| `AWAITING_RELEASE` | The turn outcome is known and native grant release is pending. |
+| `TERMINAL` | The turn outcome and exact native grant release are confirmed. `grant_released` is `true`. |
+
+An outcome is `COMPLETE`, `FAILED` or `CANCELLED`. The bounded in-memory
+readback retains the latest 4096 released turns in the current writer epoch.
+An unknown turn, mismatched grant, foreign client or previous writer receives
+HTTP `409` (`HOLD`). The persistent resource journal alone cannot establish
+the outcome of an individual turn after a writer restart.

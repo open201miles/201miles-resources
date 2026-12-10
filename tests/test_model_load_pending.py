@@ -3,6 +3,7 @@
 import hashlib
 import json
 import platform
+from contextlib import contextmanager
 from dataclasses import asdict, replace
 
 import pytest
@@ -36,8 +37,8 @@ GIB = 1024**3
 POLICY = "e" * 64
 
 
-@pytest.fixture
-def pending_host(tmp_path):
+@contextmanager
+def _pending_host(tmp_path):
     now, sequence, free = [100.0], [0], [17 * GIB]
     host = platform.node()
     spec = ModelSpec("fixture:27b", "a" * 64, 16384)
@@ -121,6 +122,12 @@ def pending_host(tmp_path):
         operator = ControllerClient("operator", frozenset({"model"}), operator=True)
         ctl = HostController(BACHFacade(arbiter, {"model": executor.adapter()}), (client, operator))
         yield ctl, client, operator, arbiter, port, free, now, writer, sensor
+
+
+@pytest.fixture
+def pending_host(tmp_path):
+    with _pending_host(tmp_path) as host:
+        yield host
 
 
 def start(ctx, *, pending=True):
@@ -335,18 +342,24 @@ def test_ambiguous_abort_retains_durable_possible_load(pending_host):
 
 @pytest.fixture
 def pending_http(pending_host):
+    with _pending_transport(pending_host) as client:
+        yield pending_host, client
+
+
+@contextmanager
+def _pending_transport(host, *, tick_seconds=.05):
     from threading import Thread
 
     from ocean_resources.client import HostClient
     from ocean_resources.service import HostService
-    ctl, client, operator, arbiter, *_ = pending_host
-    service = HostService(ctl, operator, tick_seconds=.05)
+    ctl, client, operator, arbiter, *_ = host
+    service = HostService(ctl, operator, tick_seconds=tick_seconds)
     thread = Thread(target=service.serve_forever)
     thread.start()
     http = HostClient(service.port, arbiter.authority.host_id, arbiter.authority.authority_id,
                       client.client_id, client.token)
     try:
-        yield pending_host, http
+        yield http
     finally:
         service.close()
         thread.join(5)
@@ -485,6 +498,140 @@ def test_native_generation_reconciles_timeout_and_fences_ended_turn(pending_http
             cancelled.result(timeout=5)
     assert client.finish(grant)["state"] == "IDLE"
     assert arbiter.status()["torch"] is None
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_http_turn_status_observes_one_native_turn_and_only_verified_release(tmp_path, monkeypatch, cancel):
+    import asyncio
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from ocean_resources.contracts import RequestLease
+    from ocean_resources.model_load_client import model_load_turn
+
+    with _pending_host(tmp_path) as host, _pending_transport(host) as client:
+        ctl, native, operator, arbiter, port, free, *_ = host
+
+        async def materialize():
+            async with model_load_turn(client, "model", "bach-model", "foreground") as ticket:
+                port.resident, free[0] = 19 * GIB, 4 * GIB
+                ticket["successful"] = True
+
+        asyncio.run(materialize())
+        grant = Grant(**client.status()["torch"])
+        lease = RequestLease(**client.request_status(grant.request_id)["lease"])
+        foreign = replace(client, client_id=operator.client_id, token=operator.token)
+        entered, finish_generation = Event(), Event()
+        unloading, finish_unload = Event(), Event()
+        requests = []
+
+        def generate(actual, prompt, maximum, ready, *, stop_tokens):
+            ready()
+            requests.append((prompt, maximum, stop_tokens))
+            entered.set()
+            assert finish_generation.wait(8)
+            ready()
+            return (123456,)
+
+        native_unload = port.unload
+
+        def unload(actual, owned):
+            unloading.set()
+            assert finish_unload.wait(8)
+            native_unload(actual, owned)
+
+        monkeypatch.setattr(port, "generate", generate, raising=False)
+        if cancel:
+            monkeypatch.setattr(port, "unload", unload)
+        client.begin_turn(grant, "isolated-turn")
+        with pytest.raises(Hold):
+            client.turn_status(grant, "isolated-turn")  # The grant alone has not started an inference.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            execution = pool.submit(client.generate_model, grant, "isolated-turn", [98, 76], 2)
+            try:
+                assert entered.wait(5)
+                running = {"schema": "ocean-model-turn-status.v1", "grant": asdict(grant),
+                           "turn_id": "isolated-turn", "state": "RUNNING", "outcome": None, "grant_released": False}
+                assert all(client.turn_status(grant, "isolated-turn") == running for _ in range(4))
+                with pytest.raises(Hold):
+                    foreign.turn_status(grant, "isolated-turn")
+                with pytest.raises(Hold):
+                    client.turn_status(replace(grant, generation=grant.generation + 1), "isolated-turn")
+                with pytest.raises(Hold):
+                    ctl.turn_status(native.client_id, native.token, replace(grant, generation=True), "isolated-turn")
+                with pytest.raises(Hold):
+                    client.turn_status(grant, "other-turn")
+                assert port.calls == [] and requests == [((98, 76), 2, ())]
+                if cancel:
+                    assert client.cancel(lease)["state"] == "RETURN_REQUESTED"
+                    assert client.turn_status(grant, "isolated-turn") == {**running, "state": "RETURN_REQUESTED"}
+                    client.end_turn(grant, "isolated-turn")
+                finish_generation.set()
+                if cancel:
+                    with pytest.raises(Hold):
+                        execution.result(timeout=5)
+                    assert unloading.wait(5)
+                    assert client.turn_status(grant, "isolated-turn") == {
+                        **running, "state": "RETURN_REQUESTED", "outcome": "CANCELLED",
+                    }
+                    finish_unload.set()
+                else:
+                    assert execution.result(timeout=5)["tokens"] == [123456]
+                    assert client.turn_status(grant, "isolated-turn") == {
+                        **running, "state": "AWAITING_RELEASE", "outcome": "COMPLETE",
+                    }
+                    client.end_turn(grant, "isolated-turn")
+                    client.finish(grant)
+            finally:
+                finish_generation.set()
+                finish_unload.set()
+        outcome = "CANCELLED" if cancel else "COMPLETE"
+        deadline = time.monotonic() + 5
+        while client.turn_status(grant, "isolated-turn")["state"] != "TERMINAL":
+            assert time.monotonic() < deadline
+            time.sleep(.01)
+        terminal = {**running, "state": "TERMINAL", "outcome": outcome, "grant_released": True}
+        assert client.turn_status(grant, "isolated-turn") == terminal
+        assert arbiter.status()["torch"] is None
+        assert requests == [((98, 76), 2, ())] and port.calls == ["guarded-unload"]
+        assert ctl.arbiter.authority.unresolved() is None
+
+    # The durable writer snapshot is clear after release. A new authority must not
+    # turn that absence into a terminal readback for the old writer's identity.
+    with _pending_host(tmp_path) as restarted, _pending_transport(restarted) as new_client:
+        assert new_client.authority_id != grant.authority_id
+        assert new_client.status()["torch"] is None
+        with pytest.raises(Hold):
+            new_client.turn_status(grant, "isolated-turn")
+
+
+def test_http_turn_get_never_nudges_poll_and_legacy_post_still_does(pending_host, monkeypatch):
+    from types import SimpleNamespace
+
+    from ocean_resources import service
+
+    scheduled = []
+    original = service.HostService._start_poll
+
+    def observe_poll(transport):
+        scheduled.append(transport.port)
+        original(transport)
+
+    monkeypatch.setattr(service.HostService, "_start_poll", observe_poll)
+    with monkeypatch.context() as fixed_clock:
+        fixed_clock.setattr(service, "time", SimpleNamespace(monotonic=lambda: 100.0))
+        with _pending_transport(pending_host, tick_seconds=1) as client:
+            try:
+                grant = Grant(client.authority_id, 1, "unstarted", "model", "bach-model")
+                for _ in range(4):
+                    with pytest.raises(Hold):
+                        client.turn_status(grant, "unknown-turn")
+                assert scheduled == []
+                assert client.status()["state"] == "IDLE"
+                assert scheduled == [client.port]
+            finally:
+                fixed_clock.undo()
 
 
 def test_real_http_staged_load_then_ordinary_turn_reuses_one_identity(pending_http):

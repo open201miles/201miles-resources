@@ -18,6 +18,12 @@ from .contracts import Grant, Hold, Override, SlotRequest, identity, instant, po
 from .client_leases import ClientLeaseLifecycle
 
 
+TURN_STATUS_SCHEMA = "ocean-model-turn-status.v1"
+TURN_STATUS_STATES = frozenset({"RUNNING", "RETURN_REQUESTED", "AWAITING_RELEASE", "TERMINAL"})
+TURN_OUTCOMES = frozenset({"COMPLETE", "FAILED", "CANCELLED"})
+MAX_RELEASED_TURNS = 4096
+
+
 @dataclass(frozen=True)
 class FocusPolicy:
     idle_seconds: float = 30
@@ -143,6 +149,8 @@ class HostController(ClientLeaseLifecycle):
         self._last_clock = self.arbiter.now()
         self._turns: set[str] = set()
         self._ended_turns: set[str] = set()
+        self._turn_outcomes: dict[str, str] = {}
+        self._released_turns: dict[tuple[Grant, str], str] = {}
         self._return: tuple[str, bool] | None = None
         self._transition: dict | None = None
         self._materialization: tuple[Grant, str, str] | None = None
@@ -395,11 +403,15 @@ class HostController(ClientLeaseLifecycle):
             raise ValueError("explicit bounded token input required")
         key = sha256(json.dumps((prompt, max_new_tokens, stop_tokens),
                                 separators=(",", ":")).encode()).hexdigest()
+        cancellation_observed = False
 
         def check_owned():
+            nonlocal cancellation_observed
             with self._mutex:
                 self._owned(client, grant)
                 entry = self._leases.get(grant.request_id)
+                if (entry is not None and entry["terminal"] == "CANCELLED") or turn_id in self._ended_turns:
+                    cancellation_observed = True
                 if (entry is None or entry["terminal"] or self._now() >= entry["receipt"].expires_at
                         or turn_id not in self._turns or self._return or self._audit_fault):
                     raise Hold("native generation turn is no longer live")
@@ -425,13 +437,47 @@ class HostController(ClientLeaseLifecycle):
                 check_owned()
                 generation.tokens = tokens
                 generation.state = "COMPLETE"
+                self._turn_outcomes[turn_id] = "COMPLETE"
                 return generation.readback()
         finally:
             with self._mutex:
                 if generation.state == "RUNNING":
                     generation.state = "FAILED"
+                    self._turn_outcomes[turn_id] = "CANCELLED" if cancellation_observed else "FAILED"
                 if turn_id not in self._turns:
                     self._generation = None
+
+    def turn_status(self, client_id, token, grant: Grant, turn_id: str):
+        """Observe an exact owned turn without beginning, renewing or releasing it."""
+        client = self._authenticate(client_id, token)
+        identity(turn_id)
+        if (not isinstance(grant, Grant) or not positive(grant.generation)
+                or grant.authority_id != self._authority_id):
+            raise Hold("turn belongs to a different writer session")
+        for value in (grant.request_id, grant.socket_id, grant.slot_id):
+            identity(value)
+        with self._mutex:
+            if self._owners.get(grant.request_id) != client.client_id:
+                raise Hold("client does not own this turn")
+            outcome = self._released_turns.get((grant, turn_id))
+            if outcome is not None:
+                state = "TERMINAL"
+            elif grant != self._active or self._audit_fault:
+                raise Hold("turn observation unavailable")
+            else:
+                outcome = self._turn_outcomes.get(turn_id)
+                current = self._generation
+                generating = current is not None and current.grant == grant and current.turn_id == turn_id
+                if outcome is None and not generating:
+                    raise Hold("turn observation unavailable")
+                if self._return is not None or (generating and turn_id in self._ended_turns):
+                    state = "RETURN_REQUESTED"
+                elif outcome is not None:
+                    state = "AWAITING_RELEASE"
+                else:
+                    state = "RUNNING"
+            return {"schema": TURN_STATUS_SCHEMA, "grant": asdict(grant), "turn_id": turn_id,
+                    "state": state, "outcome": outcome, "grant_released": state == "TERMINAL"}
 
     def end_turn(self, client_id, token, grant: Grant, turn_id: str):
         client = self._authenticate(client_id, token)
@@ -593,7 +639,13 @@ class HostController(ClientLeaseLifecycle):
                         entry["terminal"] = entry["terminal"] or "FINISHED"
                     self._turns.clear()
                     self._ended_turns.clear()
+                    outcomes = self._turn_outcomes
+                    self._turn_outcomes = {}
                     self._audit("released", grant=asdict(grant), requeued=requeue)
+                    for turn_id, outcome in outcomes.items():
+                        self._released_turns[(grant, turn_id)] = outcome
+                    while len(self._released_turns) > MAX_RELEASED_TURNS:
+                        self._released_turns.pop(next(iter(self._released_turns)))
             with self._mutex:
                 state = self.arbiter.status()
                 if not state["waiting"]:

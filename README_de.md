@@ -276,3 +276,27 @@ Installiere und verifiziere https://github.com/open201miles/201miles-resources (
 ## 08. Governance & Mitwirken
 
 Beiträge und Fehlerberichte sind herzlich willkommen. Bitte beachten Sie unsere [Beitragsrichtlinie](CONTRIBUTING.md), den [Verhaltenskodex](CODE_OF_CONDUCT.md), die [Sicherheitsrichtlinie](SECURITY.md) sowie die [Drittanbieter-Lizenzen / SBOM](THIRD_PARTY_LICENSES.md).
+
+## Status eines einzelnen nativen Modell-Turns
+
+`HostClient.turn_status(grant, turn_id)` verwendet den authentifizierten
+Abruf `GET /v1/focus/turn_status`. Die Abfrage bindet `host_id`, `authority_id`,
+`request_id`, `generation`, `socket_id`, `slot_id` und `turn_id`. Der zuständige
+Client verwendet dieselben Bearer- und `X-Ocean-Client`-Header wie bei den übrigen
+Focus-Operationen. Die Antwort enthält die gebundenen Kennungen und den Status.
+Prompt, Eingabe-Hash, Modellantwort und Zugangsdaten bleiben geschützt. Der Abruf
+ändert weder den regulären Pollingtakt noch den nativen Vorgang.
+
+| Status | Beleg |
+| --- | --- |
+| `RUNNING` | Die native Generierung für genau diesen Turn läuft. |
+| `RETURN_REQUESTED` | Rückgabe oder Abbruch läuft. Die Freigabe des Grants ist noch unbestätigt. |
+| `AWAITING_RELEASE` | Der Ausgang des Turns ist bekannt. Die native Freigabe des Grants steht aus. |
+| `TERMINAL` | Der Ausgang und die native Freigabe des exakten Grants sind bestätigt. `grant_released` ist `true`. |
+
+Der Ausgang ist `COMPLETE`, `FAILED` oder `CANCELLED`. Die letzten 4096
+freigegebenen Turns bleiben während derselben Writer-Epoche im Speicher
+abrufbar. Ein unbekannter Turn, ein unpassender Grant, ein fremder Client oder
+ein früherer Writer erhält HTTP `409` (`HOLD`). Aus dem dauerhaften
+Ressourcenjournal allein lässt sich der Ausgang eines einzelnen Turns nach
+einem Writer-Neustart nicht belegen.
