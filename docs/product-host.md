@@ -6,22 +6,30 @@ PIDs, profile filenames, new allocations or credentials for another client.
 `ConfiguredHost` composes the existing writer, arbiter, controller, native
 executors and service. It does not import a BACH runtime or discover jobs.
 
-The configured product writer currently runs on POSIX. Windows supports reading
-provisioned client configuration and credentials using native private-file
-verification. Windows product writer startup remains blocked pending native
-private state-directory and endpoint publication verification. Windows process
-fences are packaged and retain their original semantics. No production
+The configured product writer supports POSIX and Windows for the model API
+executor. Windows configured owned-process workspaces require a separate native
+privacy check for worker-created directories and response files. No production
 measurements, client tokens or host configuration are shipped in this repository.
 
 ## Private configuration and service lifetime
 
-Windows client configuration and credential files must be ordinary single-link
+Windows host and client configuration and credential files must be ordinary single-link
 files on a local fixed volume with persistent ACLs. Use an absolute path without
 reparse points or alternate data streams. The process user must own the file.
 Use a DACL containing standard file access-allow entries for that user only.
 Remove inherited entries that grant access to other principals. The Windows
 reader checks ownership, DACL and file identity at the open handle before
-returning data. The reader performs no ACL changes.
+returning data.
+
+On Windows, provision the existing state directory and any separate endpoint
+parent directories with a protected owner-only DACL. A protected DACL keeps
+ancestor inheritance changes out of the private write directories. The service
+holds native handles to these directories and their ancestors without sharing
+delete access while their paths are in use. It checks existing journals, audit
+files and endpoints before opening the writer. New writer files, focus audit
+files and endpoint staging files get a native owner-only DACL at creation.
+Endpoint replacement is atomic after flushing the staged contents and verifying
+the target. The service leaves operator-provisioned ACLs intact.
 
 The host file has exactly these fields:
 
@@ -92,9 +100,9 @@ The host file has exactly these fields:
 
 This is a schema template, not an approved runnable profile. Replace bracketed
 values with actual typed values and independently reviewed measurements. Paths
-must be absolute, local, unlinked and outside OneDrive. Files must be owned by
-the service user, single-linked and mode 0600; the existing state directory must
-be private (0700). Client secrets are independent, private ASCII tokens of
+must be absolute, local, unlinked and outside OneDrive. On POSIX, use mode 0600
+for single-link files owned by the service user and mode 0700 for the existing
+state directory. Client secrets are independent, private ASCII tokens of
 32–128 characters. Exactly one configured client is the polling operator.
 
 BACH starts the service explicitly with its
@@ -105,7 +113,7 @@ chat/worker processes. No shell command is taken from an HTTP client. Host
 configuration bytes are pinned at startup; profile/evidence bytes are rechecked
 on every admission. Native observation requires `ocean-resources[native]`.
 
-After binding, the service publishes each 0600 endpoint file atomically. It
+After binding, the service publishes each private endpoint file atomically. It
 contains `schema=ocean-host-client-config.v1`, `port`, `host_id`, `authority_id`,
 `client_id`, `token_file`, and an allowed `models` list. It contains no token
 value. Clients must reopen the file when beginning a new turn, so an old writer
@@ -129,8 +137,8 @@ random source. Keep it with the host's private credentials under the same
 ownership, permission and link checks. The host rejects a client bearer as
 the journal key even when the bytes come from a different private file. The
 key stays private to the configured host and is never published in client
-endpoint files. POSIX remains the supported product writer provisioning path.
-Windows loopback tests inject an isolated test key directly into the controller.
+endpoint files. Both product writer paths apply the platform's private-file
+checks when opening the key and reading the local focus audit.
 
 After the native release and its audited record, the controller appends a
 MAC-authenticated, fsynced terminal receipt to its existing focus audit. A host-keyed

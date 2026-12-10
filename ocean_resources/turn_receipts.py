@@ -40,7 +40,12 @@ def _identity(info):
     return info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_size, info.st_mtime_ns, change_time
 
 
-def _audit_bytes(path):
+def _audit_bytes(path, windows_state=None):
+    if windows_state is not None:
+        raw = windows_state.read(path, AUDIT_LIMIT)
+        if not raw.endswith(b"\n"):
+            raise Hold("focus audit is incomplete")
+        return raw
     before = path.stat(follow_symlinks=False)
     if (path.is_symlink() or not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size > AUDIT_LIMIT
             or os.name != "nt" and (before.st_uid != os.getuid() or stat.S_IMODE(before.st_mode) & 0o077)):
@@ -69,12 +74,12 @@ def _invalid_constant(value):
     raise ValueError("invalid audit constant")
 
 
-def historical_turn_outcome(path, key, host_id, client, grant, turn_id):
+def historical_turn_outcome(path, key, host_id, client, grant, turn_id, *, windows_state=None):
     expected = _fields(host_id, client.client_id, grant, turn_id)
     outcome = None
     release_seen = False
     try:
-        for line in _audit_bytes(path).split(b"\n")[:-1]:
+        for line in _audit_bytes(path, windows_state).split(b"\n")[:-1]:
             if len(line) >= AUDIT_RECORD_LIMIT:
                 raise ValueError("focus audit record exceeds bound")
             event = json.loads(line.decode("utf-8"), object_pairs_hook=_unique, parse_constant=_invalid_constant)

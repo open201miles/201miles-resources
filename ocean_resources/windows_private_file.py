@@ -35,6 +35,8 @@ _ERROR_INSUFFICIENT_BUFFER = 122
 _ACL_SIZE_INFORMATION = 2
 _ACCESS_ALLOWED_ACE_TYPE = 0
 _INHERITED_ACE = 0x10
+_DIRECTORY_ACE_INHERITANCE_FLAGS = 0x0F
+_SE_DACL_PROTECTED = 0x1000
 _EXTENDED_PATH = "\\\\?\\"
 
 
@@ -105,6 +107,8 @@ _get_ace = _api(_security, "GetAce", w.BOOL, _pointer, w.DWORD, _pointer_ref)
 _valid_sid = _api(_security, "IsValidSid", w.BOOL, _pointer)
 _sid_length = _api(_security, "GetLengthSid", w.DWORD, _pointer)
 _same_sid = _api(_security, "EqualSid", w.BOOL, _pointer, _pointer)
+_descriptor_control = _api(_security, "GetSecurityDescriptorControl", w.BOOL, _pointer,
+                           ctypes.POINTER(w.WORD), _dword_ref)
 
 
 def _local_path(path):
@@ -135,14 +139,15 @@ def _open(path):
         _close(handle)
 
 
-def _inspect(handle, canonical_path, limit):
+def _inspect(handle, canonical_path, limit, *, directory=False):
     info = _FileInformation()
     if (_file_type(handle) != _FILE_TYPE_DISK or not _file_info(handle, ctypes.byref(info))
-            or info.attributes & (_FILE_ATTRIBUTE_REPARSE_POINT | _FILE_ATTRIBUTE_DIRECTORY)
-            or info.links != 1):
+            or info.attributes & _FILE_ATTRIBUTE_REPARSE_POINT
+            or bool(info.attributes & _FILE_ATTRIBUTE_DIRECTORY) != directory
+            or (not directory and info.links != 1)):
         raise Hold("explicit unlinked host-local private file required")
     size = (info.size_high << 32) | info.size_low
-    if size > limit:
+    if limit is not None and size > limit:
         raise Hold("private configuration exceeds bound")
     actual = ctypes.create_unicode_buffer(32768)
     length = _final_path(handle, actual, len(actual), 0)
@@ -173,7 +178,7 @@ def _process_user():
         _close(handle)
 
 
-def _owner_access_only(handle, process_sid):
+def _owner_access_only(handle, process_sid, *, directory=False):
     owner, dacl, descriptor = _pointer(), _pointer(), _pointer()
     result = _security_info(handle, _SE_FILE_OBJECT, _OWNER_SECURITY_INFORMATION | _DACL_SECURITY_INFORMATION,
                             ctypes.byref(owner), None, ctypes.byref(dacl), None, ctypes.byref(descriptor))
@@ -184,12 +189,19 @@ def _owner_access_only(handle, process_sid):
                 or not _acl_info(dacl, ctypes.byref(acl), ctypes.sizeof(acl), _ACL_SIZE_INFORMATION)
                 or not acl.ace_count):
             raise Hold("private file requires the Windows process owner and an owner-only DACL")
+        allowed_flags = _INHERITED_ACE
+        if directory:
+            control, revision = w.WORD(), w.DWORD()
+            if (not _descriptor_control(descriptor, ctypes.byref(control), ctypes.byref(revision))
+                    or not control.value & _SE_DACL_PROTECTED):
+                raise Hold("private Windows writer directory requires a protected owner-only DACL")
+            allowed_flags |= _DIRECTORY_ACE_INHERITANCE_FLAGS
         for index in range(acl.ace_count):
             entry = _pointer()
             if not _get_ace(dacl, index, ctypes.byref(entry)) or not entry:
                 raise Hold("private file has an unsupported Windows DACL")
             header = _AceHeader.from_address(entry.value)
-            if (header.type != _ACCESS_ALLOWED_ACE_TYPE or header.flags & ~_INHERITED_ACE
+            if (header.type != _ACCESS_ALLOWED_ACE_TYPE or header.flags & ~allowed_flags
                     or header.size < _AllowedAce.sid_start.offset + 8):
                 raise Hold("private file has an unsupported Windows DACL")
             trustee = entry.value + _AllowedAce.sid_start.offset

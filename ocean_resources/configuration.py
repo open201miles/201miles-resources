@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .adapters import BACHFacade
 from .arbiter import HostLocalArbiter
-from .authority import HostWriterAuthority
+from .authority import MAX_JOURNAL_BYTES, HostWriterAuthority
 from .capacity import CapacityPolicy, NativeCapacitySensor
 from .client import HostClient
 from .contracts import Hold, ResourceSocket, identity
@@ -20,6 +20,10 @@ from .model_executor import MLXModelSpec, ModelAPIExecutor, ModelSpec
 from .process import OwnedProcessExecutor, ProcessCommand
 from .profiles import ProfileSource, ReviewedProfileGate
 from .service import HostService, decode_json, exact
+from .turn_receipts import AUDIT_LIMIT
+
+
+_ENDPOINT_LIMIT = 1024 * 1024
 
 
 def private_bytes(path, limit=1024 * 1024):
@@ -115,11 +119,63 @@ def _validator(config):
     return validate
 
 
+def _windows_write_paths(state, config, stack):
+    from .windows_private_writer import WindowsPrivateDirectory
+
+    if any(item["kind"] == "cpu-owned-process" for item in config["executors"]):
+        raise Hold("configured Windows owned-process workspace privacy is unavailable")
+    host_id = identity(config["host_id"])
+    root = WindowsPrivateDirectory(state, stack)
+    writer_path = root.path / (host_id + ".writer")
+    audit_path = root.path / (host_id + ".focus-audit.jsonl")
+    root.existing(writer_path, MAX_JOURNAL_BYTES + 1)
+    root.existing(audit_path, AUDIT_LIMIT)
+    directories = {root.path: root}
+    seen = {writer_path, audit_path}
+    endpoints = []
+    for item in config["clients"]:
+        endpoint = Path(item["endpoint_file"])
+        if endpoint in seen:
+            raise Hold("Windows client endpoint conflicts with another host file")
+        seen.add(endpoint)
+        directory = directories.get(endpoint.parent)
+        if directory is None:
+            directory = WindowsPrivateDirectory(endpoint.parent, stack)
+            directories[endpoint.parent] = directory
+        existing = directory.existing(endpoint, _ENDPOINT_LIMIT)
+        if existing is not None:
+            prior = decode_json(directory.read(endpoint, _ENDPOINT_LIMIT))
+            exact(prior, ("schema", "port", "host_id", "authority_id", "client_id", "token_file", "models"))
+            if (prior["schema"], prior["host_id"], prior["client_id"]) != (
+                    "ocean-host-client-config.v1", host_id, item["client_id"]):
+                raise Hold("Windows client endpoint belongs to another configuration")
+            if directory.existing(endpoint, _ENDPOINT_LIMIT) != existing:
+                raise Hold("Windows client endpoint changed during preflight")
+        endpoints.append((directory, endpoint, existing))
+    return root, endpoints
+
+
+def _configured_clients(config):
+    clients = []
+    for item in config["clients"]:
+        exact(item, {"client_id", "sockets", "token_file", "operator", "allow_interactive",
+                     "priority_floor", "require_leases", "endpoint_file"} |
+              ({"allow_model_load"} if "allow_model_load" in item else set()))
+        if item["require_leases"] is not True:
+            raise Hold("product clients require bounded request leases")
+        fields = {k: item[k] for k in ("client_id", "operator", "allow_interactive", "priority_floor", "require_leases")}
+        fields["allow_model_load"] = item.get("allow_model_load", False)
+        clients.append(ControllerClient(**fields, sockets=frozenset(item["sockets"]),
+            token=private_bytes(item["token_file"], 256).decode("ascii").strip()))
+    operators = [client for client in clients if client.operator]
+    if len(operators) != 1:
+        raise Hold("exactly one host polling operator required")
+    return tuple(clients), operators[0]
+
+
 class ConfiguredHost:
     """One explicit host writer, controller and transport; native adapters only."""
     def __init__(self, path, source_sha256, *, model_port_factory):
-        if os.name == "nt":
-            raise Hold("native Windows private state and endpoint publication verification is unavailable")
         raw = private_bytes(path)
         if hashlib.sha256(raw).hexdigest() != source_sha256:
             raise Hold("host configuration pin changed")
@@ -130,13 +186,19 @@ class ConfiguredHost:
         if config["schema"] != "ocean-host-config.v1" or config["host_id"] != platform.node():
             raise Hold("unsupported or foreign host configuration")
         turn_journal_key = _turn_journal_key(config)
-        self._stack = ExitStack()
+        self._windows_paths = ExitStack()
         self._executors = []
         self._closed = False
+        self._retiring = False
         self.service = None
+        self.writer = None
         try:
             state = Path(config["state_directory"])
-            if not state.is_dir() or state.resolve() != state or os.name != "nt" and stat.S_IMODE(state.stat().st_mode) & 0o077:
+            windows_state, windows_endpoints = None, None
+            if os.name == "nt":
+                clients, operator = _configured_clients(config)
+                windows_state, windows_endpoints = _windows_write_paths(state, config, self._windows_paths)
+            elif not state.is_dir() or state.resolve() != state or stat.S_IMODE(state.stat().st_mode) & 0o077:
                 raise Hold("existing private host state directory required")
             profiles = tuple(ProfileSource(Path(p["profile_path"]), p["profile_sha256"], Path(p["evidence_path"])) for p in config["profiles"])
             gate = ReviewedProfileGate(profiles, max_age_seconds=config["profile_max_age_seconds"])
@@ -148,7 +210,8 @@ class ConfiguredHost:
             mlx_capacity = any(item["kind"] == "model-mlx" for item in config["executors"])
             options = {"use_platform_vm_stat": True} if mlx_capacity else {}
             sensor = NativeCapacitySensor(CapacityPolicy(**cap), config["host_id"], **options)
-            self.writer = self._stack.enter_context(HostWriterAuthority(state, config["host_id"]))
+            self.writer = HostWriterAuthority(state, config["host_id"], windows_state=windows_state)
+            self.writer.__enter__()
             self.arbiter = HostLocalArbiter(self.writer, sockets, sensor, time.monotonic,
                 heartbeat_ttl=30, profile_gate=gate)
             adapters, models = {}, []
@@ -214,34 +277,34 @@ class ConfiguredHost:
                 self._executors.append(executor)
             if set(adapters) != {s.socket_id for s in sockets}:
                 raise Hold("every configured socket needs exactly one native executor")
-            clients = []
-            for item in config["clients"]:
-                exact(item, {"client_id", "sockets", "token_file", "operator", "allow_interactive",
-                             "priority_floor", "require_leases", "endpoint_file"} |
-                      ({"allow_model_load"} if "allow_model_load" in item else set()))
-                if item["require_leases"] is not True:
-                    raise Hold("product clients require bounded request leases")
-                fields = {k: item[k] for k in ("client_id", "operator", "allow_interactive", "priority_floor", "require_leases")}
-                fields["allow_model_load"] = item.get("allow_model_load", False)
-                clients.append(ControllerClient(**fields, sockets=frozenset(item["sockets"]),
-                    token=private_bytes(item["token_file"], 256).decode("ascii").strip()))
-            operators = [c for c in clients if c.operator]
-            if len(operators) != 1:
-                raise Hold("exactly one host polling operator required")
-            self.controller = HostController(BACHFacade(self.arbiter, adapters), tuple(clients), FocusPolicy(**config["focus"]),
+            if windows_state is None:
+                clients, operator = _configured_clients(config)
+            self.controller = HostController(BACHFacade(self.arbiter, adapters), clients, FocusPolicy(**config["focus"]),
                                              turn_journal_key=turn_journal_key)
-            self.service = HostService(self.controller, operators[0], port=config["port"])
-            for item, client in zip(config["clients"], clients):
-                _publish_private(item["endpoint_file"], {"schema": "ocean-host-client-config.v1",
+            self.service = HostService(self.controller, operator, port=config["port"])
+            for index, (item, client) in enumerate(zip(config["clients"], clients)):
+                endpoint = {"schema": "ocean-host-client-config.v1",
                     "port": self.service.port, "host_id": config["host_id"], "authority_id": self.writer.authority_id,
                     "client_id": client.client_id, "token_file": item["token_file"],
                     "models": [{k: v for k, v in m.items() if client.allow_model_load or k != "load_policy_sha256"}
-                               for m in models if m["socket_id"] in client.sockets]})
+                               for m in models if m["socket_id"] in client.sockets]}
+                if windows_endpoints is None:
+                    _publish_private(item["endpoint_file"], endpoint)
+                else:
+                    directory, path, expected = windows_endpoints[index]
+                    directory.publish(path, json.dumps(endpoint, sort_keys=True).encode(), expected, _ENDPOINT_LIMIT)
         except BaseException:
             if self.service is not None:
                 self.service.close()
-            self._stack.close()
+            self._close_state()
             raise
+
+    def _close_state(self):
+        # A failed Windows retirement retains both the writer and its pinned
+        # directories until the same host can confirm retirement on retry.
+        if self.writer is not None and self.writer.held:
+            self.writer.__exit__()
+        self._windows_paths.close()
 
     def serve_forever(self):
         self.service.serve_forever()
@@ -250,10 +313,12 @@ class ConfiguredHost:
         if self._closed:
             return
         self.service.close()
-        if self.arbiter.status()["torch"] is not None:
-            raise Hold("active native execution remains; retain host writer and reconcile")
-        for executor in self._executors:
-            if isinstance(executor, OwnedProcessExecutor):
-                executor.close()
-        self._stack.close()
+        if not self._retiring:
+            if self.arbiter.status()["torch"] is not None:
+                raise Hold("active native execution remains; retain host writer and reconcile")
+            for executor in self._executors:
+                if isinstance(executor, OwnedProcessExecutor):
+                    executor.close()
+            self._retiring = True
+        self._close_state()
         self._closed = True

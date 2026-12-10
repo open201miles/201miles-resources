@@ -91,16 +91,23 @@ class ControllerAudit:
         path = self.path
         if path.is_symlink():
             raise Hold("linked focus audit refused")
-        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-        descriptor = os.open(path, flags, 0o600)
-        with os.fdopen(descriptor, "ab", buffering=0) as stream:
+        windows_state = self.authority.windows_state
+        if windows_state is None:
+            flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            stream = os.fdopen(os.open(path, flags, 0o600), "ab", buffering=0)
+        else:
+            stream, _ = windows_state.open_stream(path, AUDIT_LIMIT, append=True)
+        with stream:
             opened = os.fstat(stream.fileno())
-            current = path.stat(follow_symlinks=False)
-            if ((opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino) or opened.st_nlink != 1
-                    or not stat.S_ISREG(opened.st_mode)
-                    or (event.get("event") == TURN_RECEIPT_EVENT and os.name != "nt"
-                        and (opened.st_uid != os.getuid() or stat.S_IMODE(opened.st_mode) & 0o077))):
-                raise Hold("focus audit identity changed")
+            if windows_state is None:
+                current = path.stat(follow_symlinks=False)
+                if ((opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino) or opened.st_nlink != 1
+                        or not stat.S_ISREG(opened.st_mode)
+                        or (event.get("event") == TURN_RECEIPT_EVENT and os.name != "nt"
+                            and (opened.st_uid != os.getuid() or stat.S_IMODE(opened.st_mode) & 0o077))):
+                    raise Hold("focus audit identity changed")
+            else:
+                windows_state.verify_stream(stream, path, AUDIT_LIMIT)
             content = (json.dumps(event, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
             if opened.st_size + len(content) > AUDIT_LIMIT:
                 raise Hold("focus audit requires explicit archival")
@@ -476,7 +483,8 @@ class HostController(ClientLeaseLifecycle):
                     or not client.allow_interactive or grant.socket_id not in client.sockets):
                 raise Hold("historical turn receipt unavailable")
             outcome = historical_turn_outcome(self._audit_sink.path, self._turn_journal_key,
-                                              self.arbiter.authority.host_id, client, grant, turn_id)
+                                              self.arbiter.authority.host_id, client, grant, turn_id,
+                                              windows_state=self.arbiter.authority.windows_state)
             self.arbiter.authority.require()
             return self._turn_readback(grant, turn_id, "TERMINAL", outcome)
         with self._mutex:

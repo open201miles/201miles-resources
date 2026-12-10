@@ -21,16 +21,23 @@ from ocean_resources.profiles import native_architecture
 
 def private(path, value):
     path.write_text(json.dumps(value) if not isinstance(value, str) else value)
-    path.chmod(0o600)
+    if os.name == "nt":
+        from test_windows_private_file import _set_acl
+
+        _set_acl(path)
+    else:
+        path.chmod(0o600)
     return path
 
 
-@pytest.fixture
-def configured(tmp_path, monkeypatch, request):
-    if os.name == "nt":
-        pytest.skip("Configured host requires native private state and endpoint publication verification")
+def configured_inputs(tmp_path, monkeypatch, *, with_turn_journal=False):
     root = tmp_path.resolve()
-    root.chmod(0o700)
+    if os.name == "nt":
+        from test_windows_private_file import _set_acl
+
+        _set_acl(root)
+    else:
+        root.chmod(0o700)
     now = time.time()
     spec = ModelSpec("fixture:1", "a" * 64, 4096)
     host_id = platform.node()
@@ -60,11 +67,13 @@ def configured(tmp_path, monkeypatch, request):
                      "profile_id": "p", "workload_sha256": spec.fingerprint()}],
         "clients": clients, "executors": [{"socket_id": "model", "kind": "model-api", "model": asdict(spec)}],
         "focus": {"idle_seconds": .5, "interactive_slice_seconds": 120, "background_min_seconds": 10}}
-    with_turn_journal = getattr(request, "param", False)
     if with_turn_journal:
         key_file = root / "terminal.key"
         key_file.write_bytes(os.urandom(32))
-        key_file.chmod(0o600)
+        if os.name == "nt":
+            _set_acl(key_file)
+        else:
+            key_file.chmod(0o600)
         config["turn_journal_key_file"] = str(key_file)
         config["executors"][0]["load_policy_sha256"] = "e" * 64
     cp = private(root / "host.json", config)
@@ -87,7 +96,14 @@ def configured(tmp_path, monkeypatch, request):
             self.calls.append("unload")
         def resident_bytes(self, actual):
             return 0
-    port = Port()
+    return root, cp, Port()
+
+
+@pytest.fixture
+def configured(tmp_path, monkeypatch, request):
+    if os.name == "nt":
+        pytest.skip("POSIX product fixture; Windows uses the native ACL product fixture")
+    root, cp, port = configured_inputs(tmp_path, monkeypatch, with_turn_journal=getattr(request, "param", False))
     obj = ConfiguredHost(cp, hashlib.sha256(cp.read_bytes()).hexdigest(), model_port_factory=lambda: port)
     thread = Thread(target=obj.serve_forever)
     thread.start()
