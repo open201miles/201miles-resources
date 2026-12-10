@@ -44,6 +44,23 @@ def private_bytes(path, limit=1024 * 1024):
     return data
 
 
+def _turn_journal_key(config):
+    if "turn_journal_key_file" not in config:
+        return None
+    filename = config["turn_journal_key_file"]
+    if not isinstance(filename, str) or not filename:
+        raise Hold("turn journal requires a separate private 32-byte key file")
+    if any(isinstance(client, dict) and client.get("token_file") == filename for client in config["clients"]):
+        raise Hold("turn journal key file must be separate from client credentials")
+    try:
+        private_key = private_bytes(filename, 32)
+    except (OSError, ValueError) as exc:
+        raise Hold("turn journal key file is unavailable") from exc
+    if len(private_key) != 32:
+        raise Hold("turn journal requires a separate private 32-byte key file")
+    return private_key
+
+
 def read_client(path):
     data = decode_json(private_bytes(path))
     exact(data, ("schema", "port", "host_id", "authority_id", "client_id", "token_file", "models"))
@@ -102,10 +119,12 @@ class ConfiguredHost:
         if hashlib.sha256(raw).hexdigest() != source_sha256:
             raise Hold("host configuration pin changed")
         config = decode_json(raw)
-        exact(config, ("schema", "host_id", "state_directory", "port", "capacity", "profiles",
-                       "profile_max_age_seconds", "sockets", "clients", "executors", "focus"))
+        exact(config, {"schema", "host_id", "state_directory", "port", "capacity", "profiles",
+                       "profile_max_age_seconds", "sockets", "clients", "executors", "focus"} |
+              ({"turn_journal_key_file"} if "turn_journal_key_file" in config else set()))
         if config["schema"] != "ocean-host-config.v1" or config["host_id"] != platform.node():
             raise Hold("unsupported or foreign host configuration")
+        turn_journal_key = _turn_journal_key(config)
         self._stack = ExitStack()
         self._executors = []
         self._closed = False
@@ -204,7 +223,8 @@ class ConfiguredHost:
             operators = [c for c in clients if c.operator]
             if len(operators) != 1:
                 raise Hold("exactly one host polling operator required")
-            self.controller = HostController(BACHFacade(self.arbiter, adapters), tuple(clients), FocusPolicy(**config["focus"]))
+            self.controller = HostController(BACHFacade(self.arbiter, adapters), tuple(clients), FocusPolicy(**config["focus"]),
+                                             turn_journal_key=turn_journal_key)
             self.service = HostService(self.controller, operators[0], port=config["port"])
             for item, client in zip(config["clients"], clients):
                 _publish_private(item["endpoint_file"], {"schema": "ocean-host-client-config.v1",

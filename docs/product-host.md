@@ -111,6 +111,36 @@ remove this evidence. Ordinary shutdown should first cancel/finish owned work
 and observe an idle controller. KeepAlive launch policy must not turn an
 unresolved journal into a rapid restart loop.
 
+### Terminal turn receipts after restart
+
+An operator can add `turn_journal_key_file` to `ocean-host-config.v1` to
+enable historical terminal readback. Supply an absolute path to a separate
+private regular file containing exactly 32 random bytes from a cryptographic
+random source. Keep it with the host's private credentials under the same
+ownership, permission and link checks. The host rejects a client bearer as
+the journal key even when the bytes come from a different private file. The
+key stays private to the configured host and is never published in client
+endpoint files. POSIX private-file verification is the supported product
+provisioning path. The Windows configuration file path stays blocked pending
+native private-file ACL verification. Windows loopback tests inject an
+isolated test key directly into the controller.
+
+After the native release and its audited record, the controller appends a
+MAC-authenticated, fsynced terminal receipt to its existing focus audit. A host-keyed
+subject binds the stable client ID and its credential to the receipt without
+storing either the subject key or token. The receipt contains the exact host,
+grant, turn ID and outcome. Inputs and outputs are excluded. The query checks
+the authenticated receipt and its preceding native release in a bounded read of the
+private focus audit. Each audit record is limited to 4096 bytes and the file
+to 16 MiB. Archiving the active audit removes those receipts from the HTTP
+lookup.
+
+Keep the same journal key and client credential for continuity after a restart.
+Rotation, an old receipt without a MAC, a corrupt audit or a missing
+release record leaves the matching historical request on `HOLD`. A host with
+a configured key path that cannot be read fails closed at startup. The read
+path cannot revive a previous grant or trigger work.
+
 ## Reviewed model evidence
 
 The profile has exactly the normal `ocean-reviewed-workload-profile.v1` fields:

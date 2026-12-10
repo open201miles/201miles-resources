@@ -3,6 +3,7 @@
 import hashlib
 import json
 import platform
+import secrets
 from contextlib import contextmanager
 from dataclasses import asdict, replace
 
@@ -38,7 +39,7 @@ POLICY = "e" * 64
 
 
 @contextmanager
-def _pending_host(tmp_path):
+def _pending_host(tmp_path, *, turn_journal_key=None, clients=None):
     now, sequence, free = [100.0], [0], [17 * GIB]
     host = platform.node()
     spec = ModelSpec("fixture:27b", "a" * 64, 16384)
@@ -117,10 +118,15 @@ def _pending_host(tmp_path):
             sensor, lambda: now[0], profile_gate=gate, heartbeat_ttl=30)
         port = Port()
         executor = ModelAPIExecutor(arbiter, spec, port, tmp_path.resolve(), load_policy_sha256=POLICY)
-        client = ControllerClient("bach", frozenset({"model"}), allow_interactive=True,
-            require_leases=True, allow_model_load=True)
-        operator = ControllerClient("operator", frozenset({"model"}), operator=True)
-        ctl = HostController(BACHFacade(arbiter, {"model": executor.adapter()}), (client, operator))
+        if clients is None:
+            clients = (
+                ControllerClient("bach", frozenset({"model"}), allow_interactive=True,
+                                 require_leases=True, allow_model_load=True),
+                ControllerClient("operator", frozenset({"model"}), operator=True),
+            )
+        client, operator = clients
+        ctl = HostController(BACHFacade(arbiter, {"model": executor.adapter()}), clients,
+                             turn_journal_key=turn_journal_key)
         yield ctl, client, operator, arbiter, port, free, now, writer, sensor
 
 
@@ -501,7 +507,8 @@ def test_native_generation_reconciles_timeout_and_fences_ended_turn(pending_http
 
 
 @pytest.mark.parametrize("cancel", [False, True])
-def test_http_turn_status_observes_one_native_turn_and_only_verified_release(tmp_path, monkeypatch, cancel):
+@pytest.mark.parametrize("journal", [False, True])
+def test_http_turn_status_observes_one_native_turn_and_only_verified_release(tmp_path, monkeypatch, cancel, journal):
     import asyncio
     import time
     from concurrent.futures import ThreadPoolExecutor
@@ -510,8 +517,10 @@ def test_http_turn_status_observes_one_native_turn_and_only_verified_release(tmp
     from ocean_resources.contracts import RequestLease
     from ocean_resources.model_load_client import model_load_turn
 
-    with _pending_host(tmp_path) as host, _pending_transport(host) as client:
+    key = secrets.token_bytes(32) if journal else None
+    with _pending_host(tmp_path, turn_journal_key=key) as host, _pending_transport(host) as client:
         ctl, native, operator, arbiter, port, free, *_ = host
+        audit_path = ctl._audit_sink.path
 
         async def materialize():
             async with model_load_turn(client, "model", "bach-model", "foreground") as ticket:
@@ -575,12 +584,14 @@ def test_http_turn_status_observes_one_native_turn_and_only_verified_release(tmp
                     assert client.turn_status(grant, "isolated-turn") == {
                         **running, "state": "RETURN_REQUESTED", "outcome": "CANCELLED",
                     }
+                    assert b'"event": "model-turn-released"' not in audit_path.read_bytes()
                     finish_unload.set()
                 else:
                     assert execution.result(timeout=5)["tokens"] == [123456]
                     assert client.turn_status(grant, "isolated-turn") == {
                         **running, "state": "AWAITING_RELEASE", "outcome": "COMPLETE",
                     }
+                    assert b'"event": "model-turn-released"' not in audit_path.read_bytes()
                     client.end_turn(grant, "isolated-turn")
                     client.finish(grant)
             finally:
@@ -596,14 +607,67 @@ def test_http_turn_status_observes_one_native_turn_and_only_verified_release(tmp
         assert arbiter.status()["torch"] is None
         assert requests == [((98, 76), 2, ())] and port.calls == ["guarded-unload"]
         assert ctl.arbiter.authority.unresolved() is None
+        source_audit = audit_path.read_bytes()
+        if journal:
+            records = [json.loads(line) for line in source_audit.splitlines()]
+            released = next(i for i, record in enumerate(records) if record["event"] == "released")
+            proof = records[released + 1]
+            assert proof["event"] == "model-turn-released"
+            assert proof["receipt"]["outcome"] == outcome and proof["receipt"]["grant"] == asdict(grant)
+            assert set(proof["receipt"]) == {"schema", "client_id", "host_id", "grant", "turn_id", "outcome", "grant_released"}
+            assert len(proof["receipt_tag"]) == 64
+            assert all(data not in source_audit for data in (native.token.encode(), operator.token.encode(), b"123456"))
 
-    # The durable writer snapshot is clear after release. A new authority must not
-    # turn that absence into a terminal readback for the old writer's identity.
-    with _pending_host(tmp_path) as restarted, _pending_transport(restarted) as new_client:
+    # A new authority retains no active grant. Only an authenticated release record
+    # may positively answer for the previous writer's turn.
+    clients = (native, operator)
+    with _pending_host(tmp_path, turn_journal_key=key, clients=clients) as restarted, _pending_transport(restarted) as new_client:
         assert new_client.authority_id != grant.authority_id
-        assert new_client.status()["torch"] is None
+        new_ctl, _native, _operator, new_arbiter, new_port, *_ = restarted
+        model_requests = []
+
+        def unexpected_model_request(*args, **kwargs):
+            model_requests.append(True)
+            raise AssertionError("historical GET started a model call")
+
+        monkeypatch.setattr(new_port, "generate", unexpected_model_request, raising=False)
+        if journal:
+            assert all(new_client.turn_status(grant, "isolated-turn") == terminal for _ in range(3))
+            foreign = replace(new_client, client_id=operator.client_id, token=operator.token)
+            with pytest.raises(Hold):
+                foreign.turn_status(grant, "isolated-turn")
+            with pytest.raises(Hold):
+                new_client.turn_status(grant, "unknown-turn")
+            with pytest.raises(Hold):
+                new_client.turn_status(replace(grant, generation=grant.generation + 1), "isolated-turn")
+            tampered = {**proof, "receipt": {**proof["receipt"], "outcome": "FAILED"}}
+            records[released + 1] = tampered
+            mutated_audit = b"".join(json.dumps(record).encode() + b"\n" for record in records)
+            records[released + 1] = proof
+            without_release = b"".join(json.dumps(record).encode() + b"\n"
+                                       for i, record in enumerate(records) if i != released)
+            for content in (mutated_audit, without_release, source_audit + json.dumps(proof).encode() + b"\n",
+                            source_audit + b"{\"event\":"):
+                audit_path.write_bytes(content)
+                with pytest.raises(Hold):
+                    new_client.turn_status(grant, "isolated-turn")
+            audit_path.write_bytes(source_audit)
+            assert new_client.turn_status(grant, "isolated-turn") == terminal
+        else:
+            with pytest.raises(Hold):
+                new_client.turn_status(grant, "isolated-turn")
+        assert model_requests == [] and new_port.calls == []
+        assert new_arbiter.status()["torch"] is None and new_ctl._owners == {}
         with pytest.raises(Hold):
-            new_client.turn_status(grant, "isolated-turn")
+            new_client.begin_turn(grant, "isolated-turn")
+
+    if journal:
+        rotated = replace(native, token=secrets.token_urlsafe(32))
+        for read_key, read_clients in ((None, clients), (secrets.token_bytes(32), clients), (key, (rotated, operator))):
+            with _pending_host(tmp_path, turn_journal_key=read_key, clients=read_clients) as restarted:
+                with _pending_transport(restarted) as new_client:
+                    with pytest.raises(Hold):
+                        new_client.turn_status(grant, "isolated-turn")
 
 
 def test_http_turn_get_never_nudges_poll_and_legacy_post_still_does(pending_host, monkeypatch):

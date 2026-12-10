@@ -11,16 +11,18 @@ from hashlib import sha256
 import json
 import os
 import secrets
+import stat
 from threading import Lock, RLock
 
 from .adapters import BACHFacade
 from .contracts import Grant, Hold, Override, SlotRequest, identity, instant, positive
 from .client_leases import ClientLeaseLifecycle
+from .turn_receipts import (AUDIT_LIMIT, AUDIT_RECORD_LIMIT, TURN_RECEIPT_EVENT,
+                            TURN_OUTCOMES, historical_turn_outcome, seal_turn_receipt)
 
 
 TURN_STATUS_SCHEMA = "ocean-model-turn-status.v1"
 TURN_STATUS_STATES = frozenset({"RUNNING", "RETURN_REQUESTED", "AWAITING_RELEASE", "TERMINAL"})
-TURN_OUTCOMES = frozenset({"COMPLETE", "FAILED", "CANCELLED"})
 MAX_RELEASED_TURNS = 4096
 
 
@@ -89,19 +91,28 @@ class ControllerAudit:
         path = self.path
         if path.is_symlink():
             raise Hold("linked focus audit refused")
-        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         descriptor = os.open(path, flags, 0o600)
         with os.fdopen(descriptor, "ab", buffering=0) as stream:
             opened = os.fstat(stream.fileno())
             current = path.stat(follow_symlinks=False)
-            if (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino) or opened.st_nlink != 1:
+            if ((opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino) or opened.st_nlink != 1
+                    or not stat.S_ISREG(opened.st_mode)
+                    or (event.get("event") == TURN_RECEIPT_EVENT and os.name != "nt"
+                        and (opened.st_uid != os.getuid() or stat.S_IMODE(opened.st_mode) & 0o077))):
                 raise Hold("focus audit identity changed")
-            if opened.st_size >= 16 * 1024 * 1024:
-                raise Hold("focus audit requires explicit archival")
             content = (json.dumps(event, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
-            if len(content) > 4096 or stream.write(content) != len(content):
+            if opened.st_size + len(content) > AUDIT_LIMIT:
+                raise Hold("focus audit requires explicit archival")
+            if len(content) > AUDIT_RECORD_LIMIT or stream.write(content) != len(content):
                 raise Hold("focus audit write failed")
             os.fsync(stream.fileno())
+        if event.get("event") == TURN_RECEIPT_EVENT and os.name != "nt":
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
 
 
 @dataclass
@@ -126,7 +137,7 @@ class HostController(ClientLeaseLifecycle):
     task claims, checkpoints and publish gates are never overridden here.
     """
     def __init__(self, facade: BACHFacade, clients: tuple[ControllerClient, ...],
-                 policy: FocusPolicy = FocusPolicy(), *, audit=None):
+                 policy: FocusPolicy = FocusPolicy(), *, audit=None, turn_journal_key: bytes | None = None):
         if not isinstance(facade, BACHFacade) or not isinstance(policy, FocusPolicy):
             raise ValueError("existing facade and focus policy required")
         if not isinstance(clients, tuple) or not clients or any(not isinstance(c, ControllerClient) for c in clients):
@@ -135,6 +146,10 @@ class HostController(ClientLeaseLifecycle):
             raise ValueError("client identities and credentials must be unique")
         if audit is not None and not callable(audit):
             raise ValueError("audit must be callable")
+        if turn_journal_key is not None and (type(turn_journal_key) is not bytes or len(turn_journal_key) != 32
+                or audit is not None or any(secrets.compare_digest(turn_journal_key, c.token.encode("ascii"))
+                                            for c in clients)):
+            raise Hold("independent 32-byte turn journal key and native focus audit required")
         self.facade, self.arbiter, self.policy = facade, facade.arbiter, policy
         self.arbiter.claim_controller()
         self._pid = os.getpid()
@@ -159,6 +174,7 @@ class HostController(ClientLeaseLifecycle):
         self._audit_fault = False
         self._pending_audit: dict | None = None
         self._audit_sink = ControllerAudit(self.arbiter.authority) if audit is None else audit
+        self._turn_journal_key = turn_journal_key
 
     def _authenticate(self, client_id, token) -> ControllerClient:
         # The PID fence precedes every potentially inherited lock.
@@ -451,11 +467,18 @@ class HostController(ClientLeaseLifecycle):
         """Observe an exact owned turn without beginning, renewing or releasing it."""
         client = self._authenticate(client_id, token)
         identity(turn_id)
-        if (not isinstance(grant, Grant) or not positive(grant.generation)
-                or grant.authority_id != self._authority_id):
-            raise Hold("turn belongs to a different writer session")
-        for value in (grant.request_id, grant.socket_id, grant.slot_id):
+        if not isinstance(grant, Grant) or not positive(grant.generation):
+            raise Hold("turn observation unavailable")
+        for value in (grant.authority_id, grant.request_id, grant.socket_id, grant.slot_id):
             identity(value)
+        if grant.authority_id != self._authority_id:
+            if (self._turn_journal_key is None or not isinstance(self._audit_sink, ControllerAudit)
+                    or not client.allow_interactive or grant.socket_id not in client.sockets):
+                raise Hold("historical turn receipt unavailable")
+            outcome = historical_turn_outcome(self._audit_sink.path, self._turn_journal_key,
+                                              self.arbiter.authority.host_id, client, grant, turn_id)
+            self.arbiter.authority.require()
+            return self._turn_readback(grant, turn_id, "TERMINAL", outcome)
         with self._mutex:
             if self._owners.get(grant.request_id) != client.client_id:
                 raise Hold("client does not own this turn")
@@ -476,8 +499,26 @@ class HostController(ClientLeaseLifecycle):
                     state = "AWAITING_RELEASE"
                 else:
                     state = "RUNNING"
-            return {"schema": TURN_STATUS_SCHEMA, "grant": asdict(grant), "turn_id": turn_id,
-                    "state": state, "outcome": outcome, "grant_released": state == "TERMINAL"}
+            return self._turn_readback(grant, turn_id, state, outcome)
+
+    @staticmethod
+    def _turn_readback(grant, turn_id, state, outcome):
+        return {"schema": TURN_STATUS_SCHEMA, "grant": asdict(grant), "turn_id": turn_id,
+                "state": state, "outcome": outcome, "grant_released": state == "TERMINAL"}
+
+    def _record_released_turns(self, grant, outcomes):
+        owner = self._clients.get(self._owners.get(grant.request_id))
+        for turn_id, outcome in outcomes.items():
+            if outcome not in TURN_OUTCOMES:
+                raise Hold("unknown native turn outcome after release")
+            if (self._turn_journal_key is not None and isinstance(self._audit_sink, ControllerAudit)
+                    and owner is not None and owner.allow_interactive and grant.socket_id in owner.sockets):
+                receipt, tag = seal_turn_receipt(self._turn_journal_key, self.arbiter.authority.host_id,
+                                                owner, grant, turn_id, outcome)
+                self._audit(TURN_RECEIPT_EVENT, receipt=receipt, receipt_tag=tag)
+            self._released_turns[(grant, turn_id)] = outcome
+            if len(self._released_turns) > MAX_RELEASED_TURNS:
+                self._released_turns.pop(next(iter(self._released_turns)))
 
     def end_turn(self, client_id, token, grant: Grant, turn_id: str):
         client = self._authenticate(client_id, token)
@@ -642,10 +683,7 @@ class HostController(ClientLeaseLifecycle):
                     outcomes = self._turn_outcomes
                     self._turn_outcomes = {}
                     self._audit("released", grant=asdict(grant), requeued=requeue)
-                    for turn_id, outcome in outcomes.items():
-                        self._released_turns[(grant, turn_id)] = outcome
-                    while len(self._released_turns) > MAX_RELEASED_TURNS:
-                        self._released_turns.pop(next(iter(self._released_turns)))
+                    self._record_released_turns(grant, outcomes)
             with self._mutex:
                 state = self.arbiter.status()
                 if not state["waiting"]:

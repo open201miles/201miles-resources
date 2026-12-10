@@ -310,6 +310,9 @@ untouched.
 
 An outcome is `COMPLETE`, `FAILED` or `CANCELLED`. The bounded in-memory
 readback retains the latest 4096 released turns in the current writer epoch.
-An unknown turn, mismatched grant, foreign client or previous writer receives
-HTTP `409` (`HOLD`). The persistent resource journal alone cannot establish
-the outcome of an individual turn after a writer restart.
+With an independently provisioned `turn_journal_key_file`, the host can also
+verify an authenticated terminal receipt after restart. The exact native release must
+have completed and the receipt must match the client's current credential and
+socket scope. Other historical, unknown or mismatched turns return HTTP `409`
+(`HOLD`). Restart never makes an old grant valid for a write operation.
+See [private key provisioning and retention](docs/product-host.md#terminal-turn-receipts-after-restart).

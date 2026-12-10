@@ -296,7 +296,9 @@ Prompt, Eingabe-Hash, Modellantwort und Zugangsdaten bleiben geschützt. Der Abr
 
 Der Ausgang ist `COMPLETE`, `FAILED` oder `CANCELLED`. Die letzten 4096
 freigegebenen Turns bleiben während derselben Writer-Epoche im Speicher
-abrufbar. Ein unbekannter Turn, ein unpassender Grant, ein fremder Client oder
-ein früherer Writer erhält HTTP `409` (`HOLD`). Aus dem dauerhaften
-Ressourcenjournal allein lässt sich der Ausgang eines einzelnen Turns nach
-einem Writer-Neustart nicht belegen.
+abrufbar. Mit separat eingerichtetem `turn_journal_key_file` kann der Host
+einen bestätigten Terminalbeleg auch nach Neustart verifizieren. Maßgeblich
+sind die belegte native Freigabe, das aktuelle Credential des ursprünglichen
+Clients und dessen Socket-Berechtigung. Ohne passenden Beleg meldet der Host
+`409 HOLD`. Frühere Grants bleiben für Schreiboperationen gesperrt.
+[Schlüsseldatei und Aufbewahrung](docs/product-host.md#terminal-turn-receipts-after-restart).

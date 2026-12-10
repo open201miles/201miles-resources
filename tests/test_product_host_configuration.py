@@ -34,7 +34,7 @@ def private(path, value):
 
 
 @pytest.fixture
-def configured(tmp_path, monkeypatch):
+def configured(tmp_path, monkeypatch, request):
     if os.name == "nt":
         pytest.skip("Configured host requires native private-file ACL verification")
     root = tmp_path.resolve()
@@ -68,6 +68,13 @@ def configured(tmp_path, monkeypatch):
                      "profile_id": "p", "workload_sha256": spec.fingerprint()}],
         "clients": clients, "executors": [{"socket_id": "model", "kind": "model-api", "model": asdict(spec)}],
         "focus": {"idle_seconds": .5, "interactive_slice_seconds": 120, "background_min_seconds": 10}}
+    with_turn_journal = getattr(request, "param", False)
+    if with_turn_journal:
+        key_file = root / "terminal.key"
+        key_file.write_bytes(os.urandom(32))
+        key_file.chmod(0o600)
+        config["turn_journal_key_file"] = str(key_file)
+        config["executors"][0]["load_policy_sha256"] = "e" * 64
     cp = private(root / "host.json", config)
     sequence = [0]
     def sensor(*args):
@@ -77,6 +84,8 @@ def configured(tmp_path, monkeypatch):
         return read
     monkeypatch.setattr("ocean_resources.configuration.NativeCapacitySensor", sensor)
     class Port:
+        supports_load_pending = with_turn_journal
+
         def __init__(self):
             self.calls = []
         def verify_available(self, actual):
@@ -93,13 +102,77 @@ def configured(tmp_path, monkeypatch):
     try:
         yield obj, root, port, cp
     finally:
-        obj.service.close()
+        if not obj._closed:
+            obj.service.close()
         thread.join(5)
-        if obj.arbiter.status()["torch"] is None:
-            obj.close()
-        else:
-            # Failed tests retain the durable journal; this fixture owns no model/process.
-            obj.writer.__exit__(None, None, None)
+        if not obj._closed:
+            if obj.arbiter.status()["torch"] is None:
+                obj.close()
+            else:
+                # Failed tests retain the durable journal; this fixture owns no model/process.
+                obj.writer.__exit__(None, None, None)
+
+
+@pytest.mark.parametrize("configured", [True], indirect=True)
+def test_configured_host_loads_independent_key_and_keeps_it_private_after_restart(configured, monkeypatch):
+    obj, root, port, config_path = configured
+    key_path = root / "terminal.key"
+    key = key_path.read_bytes()
+    requests = []
+
+    def generate(_spec, prompt, _maximum, ready, *, stop_tokens):
+        ready()
+        requests.append(prompt)
+        return (99,)
+
+    monkeypatch.setattr(port, "generate", generate, raising=False)
+    client, _models = read_client(root / "bach.json")
+    assert str(key_path) not in (root / "bach.json").read_text()
+
+    async def perform_turn():
+        async with model_turn(client, "model", "chat", "foreground", ttl_seconds=3) as observed:
+            grant = Grant(**observed["grant"])
+            turn_id = observed["turn_id"]
+            result = await asyncio.to_thread(client.generate_model, grant, turn_id, [1], 2)
+            assert result["tokens"] == [99]
+        return grant, turn_id
+
+    grant, turn_id = asyncio.run(perform_turn())
+    client.finish(grant)
+    assert client.turn_status(grant, turn_id)["state"] == "TERMINAL"
+    obj.close()
+    source_sha = hashlib.sha256(config_path.read_bytes()).hexdigest()
+
+    key_path.chmod(0o644)
+    with pytest.raises(Hold, match="private configuration permissions"):
+        ConfiguredHost(config_path, source_sha, model_port_factory=lambda: port)
+    key_path.chmod(0o600)
+    key_path.write_bytes(b"invalid")
+    with pytest.raises(Hold, match="separate private 32-byte key"):
+        ConfiguredHost(config_path, source_sha, model_port_factory=lambda: port)
+    key_path.unlink()
+    with pytest.raises(Hold, match="key file is unavailable"):
+        ConfiguredHost(config_path, source_sha, model_port_factory=lambda: port)
+    key_path.write_bytes(client.token.encode("ascii"))
+    key_path.chmod(0o600)
+    with pytest.raises(Hold, match="independent 32-byte turn journal key"):
+        ConfiguredHost(config_path, source_sha, model_port_factory=lambda: port)
+    key_path.write_bytes(key)
+    key_path.chmod(0o600)
+
+    restarted = ConfiguredHost(config_path, source_sha, model_port_factory=lambda: port)
+    server = Thread(target=restarted.serve_forever)
+    server.start()
+    try:
+        current, _models = read_client(root / "bach.json")
+        assert current.authority_id != grant.authority_id
+        assert current.turn_status(grant, turn_id) == {"schema": "ocean-model-turn-status.v1",
+            "grant": asdict(grant), "turn_id": turn_id, "state": "TERMINAL", "outcome": "COMPLETE", "grant_released": True}
+        assert requests == [(1,)]
+    finally:
+        restarted.close()
+        server.join(5)
+        assert not server.is_alive()
 
 
 @pytest.mark.skipif(platform.system() != "Darwin" or platform.machine() != "arm64",
