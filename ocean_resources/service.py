@@ -6,6 +6,7 @@ import os
 import socket
 from threading import BoundedSemaphore, Event, Lock, Thread, Timer, current_thread
 import time
+from urllib.parse import parse_qsl
 
 from .contracts import Grant, Hold, HybridPlannerPointer, RequestLease, SlotRequest, identity, positive
 from .controller import ControllerClient, HostController, OverrideCommand
@@ -16,6 +17,7 @@ OPERATIONS = frozenset({"status", "submit", "submit_leased", "renew", "cancel", 
                         "begin_turn", "end_turn", "override", "finish", "tick",
                         "submit_model_load", "begin_model_load", "materialize_model_load",
                         "complete_model_load", "generate_model"})
+TURN_STATUS_PATH = "/v1/focus/turn_status"
 
 
 def decode_json(raw: bytes) -> dict:
@@ -186,22 +188,38 @@ class HostService:
                 self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(content)
-            def do_POST(self):
-                try:
-                    owner._require()
-                    expected_host = f"127.0.0.1:{owner.port}"
-                    if (self.headers.get_all("Host") != [expected_host] or self.headers.get_all("Origin")
+            def authenticated_request(self):
+                owner._require()
+                expected_host = f"127.0.0.1:{owner.port}"
+                if (self.headers.get_all("Host") != [expected_host] or self.headers.get_all("Origin")
                         or self.headers.get_all("Transfer-Encoding")
                         or len(self.headers.get_all("Authorization", [])) != 1
-                        or len(self.headers.get_all("X-Ocean-Client", [])) != 1
-                        or len(self.headers.get_all("Content-Length", [])) != 1
+                        or len(self.headers.get_all("X-Ocean-Client", [])) != 1):
+                    raise ValueError("invalid local transport headers")
+                authorization = self.headers["Authorization"]
+                if not authorization.startswith("Bearer "):
+                    raise Hold("missing transport authentication")
+                client_id, token = self.headers["X-Ocean-Client"], authorization[7:]
+                owner.controller._authenticate(client_id, token)
+                return client_id, token
+            def do_GET(self):
+                try:
+                    client_id, token = self.authenticated_request()
+                    if self.headers.get_all("Content-Length", []) not in ([], ["0"]):
+                        raise ValueError("turn status has no body")
+                    self.server.admit_socket(self.connection)
+                    result = owner.read_turn_status(client_id, token, self.path)
+                    self.respond(200, {"schema": SCHEMA, "state": "OK", "result": result})
+                except Hold:
+                    self.respond(409, {"schema": SCHEMA, "state": "HOLD"})
+                except Exception:
+                    self.respond(400, {"schema": SCHEMA, "state": "HOLD"})
+            def do_POST(self):
+                try:
+                    client_id, token = self.authenticated_request()
+                    if (len(self.headers.get_all("Content-Length", [])) != 1
                         or self.headers.get("Content-Type") != "application/json"):
                         raise ValueError("invalid local transport headers")
-                    authorization = self.headers["Authorization"]
-                    if not authorization.startswith("Bearer "):
-                        raise Hold("missing transport authentication")
-                    client_id, token = self.headers["X-Ocean-Client"], authorization[7:]
-                    owner.controller._authenticate(client_id, token)
                     length = int(self.headers["Content-Length"])
                     if not 0 < length <= LIMIT:
                         raise ValueError("bounded transport content length required")
@@ -210,6 +228,7 @@ class HostService:
                         raise ValueError("incomplete transport body")
                     message = decode_json(raw)
                     self.server.admit_socket(self.connection)
+                    owner._start_poll()
                     result = owner.dispatch(client_id, token, self.path, message)
                     self.respond(200, {"schema": SCHEMA, "state": "OK", "result": result})
                 except Hold:
@@ -217,13 +236,37 @@ class HostService:
                 except Exception:
                     self.respond(400, {"schema": SCHEMA, "state": "HOLD"})
         self._server = _Server(("127.0.0.1", port), Handler)
-        self._server.timeout = tick_seconds
+        self._tick_seconds = tick_seconds
         self.port = self._server.server_address[1]
 
     def _require(self):
         if os.getpid() != self._pid or self._closed:
             raise Hold("foreign or closed host transport")
         self.controller.arbiter.authority.require()
+
+    def read_turn_status(self, client_id, token, path):
+        self._require()
+        self._admit()
+        if self._poll_failed.is_set():
+            raise Hold("host transport polling failed; retain native state")
+        route, _, query = path.partition("?")
+        if route != TURN_STATUS_PATH or len(query) > 1024:
+            raise ValueError("unknown or unbounded turn status path")
+        pairs = parse_qsl(query, strict_parsing=True, errors="strict", max_num_fields=7)
+        params = dict(pairs)
+        exact(params, ("host_id", "authority_id", "request_id", "socket_id", "slot_id", "generation", "turn_id"))
+        if len(pairs) != len(params):
+            raise ValueError("duplicate turn status field")
+        host_id = identity(params.pop("host_id"))
+        turn_id = identity(params.pop("turn_id"))
+        generation = params["generation"]
+        if not generation.isascii() or not generation.isdecimal() or len(generation) > 19:
+            raise ValueError("bounded decimal grant generation required")
+        params["generation"] = int(generation)
+        grant = contract(Grant, params)
+        if host_id != self.controller.arbiter.authority.host_id:
+            raise Hold("transport targets a different host")
+        return self.controller.turn_status(client_id, token, grant, turn_id)
 
     def dispatch(self, client_id, token, path, message):
         self._require()
@@ -342,10 +385,15 @@ class HostService:
             raise Hold("host transport loop is already running")
         self._finished.clear()
         try:
+            next_poll = time.monotonic() + self._tick_seconds
             while not self._stop.is_set():
                 self._require()
+                now = time.monotonic()
+                if now >= next_poll:
+                    self._start_poll()
+                    next_poll = now + self._tick_seconds
+                self._server.timeout = max(0, next_poll - time.monotonic())
                 self._server.handle_request()
-                self._start_poll()
         finally:
             self._finished.set()
             self._running.release()

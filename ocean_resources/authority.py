@@ -22,9 +22,10 @@ _FAILED_CLOSE_HOLDS = {}
 
 
 class HostWriterAuthority:
-    def __init__(self, directory: Path, host_id: str):
+    def __init__(self, directory: Path, host_id: str, *, windows_state=None):
         self.host_id = identity(host_id)
         self.directory = Path(directory)
+        self.windows_state = windows_state
         self.authority_id = ""
         self._stream = None
         self._pid = None
@@ -52,13 +53,16 @@ class HostWriterAuthority:
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
         try:
-            try:
-                descriptor = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o600)
-                created = True
-            except FileExistsError:
-                descriptor = os.open(path, flags)
-                created = False
-            stream = os.fdopen(descriptor, "r+b", buffering=0)
+            if self.windows_state is not None:
+                stream, created = self.windows_state.open_stream(path, MAX_JOURNAL_BYTES + 1)
+            else:
+                try:
+                    descriptor = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o600)
+                    created = True
+                except FileExistsError:
+                    descriptor = os.open(path, flags)
+                    created = False
+                stream = os.fdopen(descriptor, "r+b", buffering=0)
             if os.name == "nt":
                 import msvcrt
                 stream.seek(0)
@@ -93,6 +97,9 @@ class HostWriterAuthority:
         if not allow_retired and not self._epoch_active:
             raise Hold("host-local writer epoch is retired")
         try:
+            if self.windows_state is not None:
+                self.windows_state.verify_stream(self._stream, self._path, MAX_JOURNAL_BYTES + 1)
+                return
             current = self._path.stat(follow_symlinks=False)
             opened = os.fstat(self._stream.fileno())
             if self._path.is_symlink() or (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):

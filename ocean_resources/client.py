@@ -2,9 +2,11 @@
 from dataclasses import asdict, dataclass, field
 from http.client import HTTPConnection
 import json
+from urllib.parse import urlencode
 
-from .contracts import Hold, RequestLease, identity
-from .service import LIMIT, OPERATIONS, SCHEMA, decode_json
+from .contracts import Grant, Hold, RequestLease, identity, positive
+from .controller import TURN_OUTCOMES, TURN_STATUS_SCHEMA, TURN_STATUS_STATES
+from .service import LIMIT, OPERATIONS, SCHEMA, TURN_STATUS_PATH, decode_json
 
 
 @dataclass(frozen=True)
@@ -34,11 +36,15 @@ class HostClient:
                               "payload": {} if payload is None else payload}, allow_nan=False).encode()
         if len(content) > LIMIT:
             raise ValueError("host client message exceeds bound")
+        return self._request("POST", "/v1/focus/" + operation, content)
+
+    def _request(self, method, path, content=None):
         connection = HTTPConnection("127.0.0.1", self.port, timeout=self.timeout_seconds)
         try:
-            connection.request("POST", "/v1/focus/" + operation, body=content,
-                headers={"Authorization": "Bearer " + self.token, "X-Ocean-Client": self.client_id,
-                         "Content-Type": "application/json"})
+            headers = {"Authorization": "Bearer " + self.token, "X-Ocean-Client": self.client_id}
+            if content is not None:
+                headers["Content-Type"] = "application/json"
+            connection.request(method, path, body=content, headers=headers)
             response = connection.getresponse()
             raw = response.read(LIMIT + 1)
             result = decode_json(raw)
@@ -125,6 +131,28 @@ class HostClient:
                 or tokens is not None and (not isinstance(tokens, list) or len(tokens) > max_new_tokens
                     or any(type(token) is not int or not 0 <= token <= 0x7fffffff for token in tokens))):
             raise Hold("host returned an unrelated native generation readback")
+        return value
+
+    def turn_status(self, grant: Grant, turn_id: str):
+        identity(turn_id)
+        if not isinstance(grant, Grant) or not positive(grant.generation):
+            raise ValueError("explicit turn grant required")
+        for value in (grant.authority_id, grant.request_id, grant.socket_id, grant.slot_id):
+            identity(value)
+        binding = asdict(grant)
+        query = urlencode({"host_id": self.host_id, **binding, "turn_id": turn_id})
+        value = self._request("GET", TURN_STATUS_PATH + "?" + query)
+        if (not isinstance(value, dict)
+                or set(value) != {"schema", "grant", "turn_id", "state", "outcome", "grant_released"}
+                or value["schema"] != TURN_STATUS_SCHEMA or value["grant"] != binding or value["turn_id"] != turn_id
+                or not isinstance(value["state"], str) or value["state"] not in TURN_STATUS_STATES
+                or value["grant_released"] is not (value["state"] == "TERMINAL")):
+            raise Hold("host returned an unrelated turn status")
+        outcome = value["outcome"]
+        if (outcome is None and value["state"] in {"TERMINAL", "AWAITING_RELEASE"}
+                or outcome is not None and (not isinstance(outcome, str) or outcome not in TURN_OUTCOMES
+                                             or value["state"] == "RUNNING")):
+            raise Hold("host returned an invalid turn outcome")
         return value
 
     def begin_turn(self, grant, turn_id):
