@@ -49,4 +49,4 @@
 - **Minimale Angriffsfläche (`INV-LOCAL-01` / `INV-LOCAL-04`):** Keine Telemetrie, kein Cloud-Egress, keine impliziten Netzwerkaufrufe beim Import und keine privilegierten Systemrechte (`Zero-Root`).
 - **Versionsschranken (Laufzeit & Build-Zeit):** Zur Python-Laufzeit werden optionale Abhängigkeiten (`psutil >= 5.9.6, < 8`, `mlx == 0.32.0`, `mlx-lm == 0.31.3`) vor der Nutzung geprüft und bei Abweichung fail-closed mit `Hold` abgewiesen; beim optionalen C++20-Quellbau (`native/mlx/CMakeLists.txt`) werden `nanobind == 2.13.0` (`EXACT`) und `mlx == 0.32.0` zur CMake-Konfigurationszeit erzwungen.
 - **Automatisierte Überwachung:** Wöchentliche Dependabot-Prüfung für `github-actions` und `pip` (`.github/dependabot.yml`).
-- **Verbindliche Reaktionsziele ([SECURITY.md](SECURITY.md)):** Eingangsbestätigung binnen **48 Stunden**, Triage binnen **5 Werktagen**, Behebungsziel für kritische/hohe Schwachstellen binnen **30 Kalendertagen**.
+- **Reaktionsziele ([SECURITY.md](SECURITY.md)):** Eingangsbestätigung binnen **48 Stunden**, Triage binnen **5 Werktagen**, Behebungsziel für kritische/hohe Schwachstellen binnen **30 Kalendertagen**.

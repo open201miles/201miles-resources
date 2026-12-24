@@ -13,7 +13,7 @@
 | 7. Personal & Local Path Hygiene | PASS | Keine hartcodierten Benutzer- oder Workstation-Pfade in Code oder Dokumentation. |
 | 8. PII & Internal Metadata Hygiene | PASS | Keine privaten E-Mail-Adressen oder internen Hostnamen; `SKILL.md` und `ellmos-module.v2.json` konsistent auf `public`. |
 | 9. Standalone Packaging & Zero Mandatory Dependencies | PASS | Keine internen BACH-Konfigurationsdateien getrackt; `dependencies = []` (reiner Stdlib-Import ohne installierte optionale Extras verifiziert). |
-| 10. Security Policy, SBOM & CI Matrix | PASS | `SECURITY.md` mit verbindlichen SLAs (`48h` / `5d` / `30d`), `THIRD_PARTY_LICENSES.md` (Level-1 SBOM), Dependabot (`github-actions` + `pip`) und 3×3-OS/Python-CI-Matrix aktiv. |
+| 10. Security Policy, SBOM & CI Matrix | PASS | `SECURITY.md` mit angestrebten SLAs (`48h` / `5d` / `30d`), `THIRD_PARTY_LICENSES.md` (Level-1 SBOM), Dependabot (`github-actions` + `pip`) und 3×3-OS/Python-CI-Matrix aktiv. |
 
 ---
 
