@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/banner.svg" alt="201miles-resources banner" width="100%">
+</p>
+
 # ocean-resources — RAM Distributor & Model Runtime Scheduler
 
 [![Version: 0.2.0](https://img.shields.io/badge/version-0.2.0-blue.svg)](pyproject.toml)

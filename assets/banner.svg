@@ -1,0 +1,126 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" width="1200" height="300">
+  <defs>
+    <style>
+      .font-sans {
+        font-family: 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
+      }
+      .font-mono {
+        font-family: 'Cascadia Code', Consolas, Monaco, monospace;
+      }
+    </style>
+
+    <!-- Background Gradients -->
+    <linearGradient id="bg-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#080c14" />
+      <stop offset="50%" stop-color="#0f172a" />
+      <stop offset="100%" stop-color="#07090e" />
+    </linearGradient>
+
+    <!-- Title Gradient -->
+    <linearGradient id="title-grad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#ffffff" />
+      <stop offset="65%" stop-color="#e2e8f0" />
+      <stop offset="100%" stop-color="#38bdf8" />
+    </linearGradient>
+
+    <!-- Ambient Glow Radials -->
+    <radialGradient id="glow-p" cx="170" cy="140" r="200" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#080c14" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="glow-s" cx="550" cy="160" r="220" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#a78bfa" stop-opacity="0.12" />
+      <stop offset="100%" stop-color="#080c14" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- Drop Shadow Filter for Glassmorphic Elements -->
+    <filter id="drop-shadow" x="-10%" y="-10%" width="120%" height="120%">
+      <feDropShadow dx="0" dy="6" stdDeviation="10" flood-color="#000000" flood-opacity="0.6" />
+    </filter>
+  </defs>
+
+  <!-- Background Base Layer -->
+  <rect width="1200" height="300" fill="url(#bg-grad)" />
+
+  <!-- Technical Coordinate Grid Overlay -->
+  <g opacity="0.07" stroke="#94a3b8" stroke-width="1">
+    <path d="M0 50 H1200 M0 100 H1200 M0 150 H1200 M0 200 H1200 M0 250 H1200" />
+    <path d="M100 0 V300 M200 0 V300 M300 0 V300 M400 0 V300 M500 0 V300 M600 0 V300 M700 0 V300 M800 0 V300 M900 0 V300 M1000 0 V300 M1100 0 V300" />
+  </g>
+
+  <!-- Ambient Glow Orbs -->
+  <circle cx="170" cy="140" r="200" fill="url(#glow-p)" />
+  <circle cx="550" cy="160" r="220" fill="url(#glow-s)" />
+
+  <!-- Left Accent Bar -->
+  <rect x="0" y="0" width="5" height="300" fill="#38bdf8" />
+
+  <!-- Motif -->
+  <g transform="translate(45, 40)">
+    <rect x="0" y="20" width="190" height="38" rx="6" fill="#0f172a" stroke="#334155" stroke-width="1.5"/>
+    <rect x="5" y="25" width="150" height="28" rx="4" fill="#38bdf8" fill-opacity="0.28" stroke="#38bdf8" stroke-width="1.2"/>
+    <text x="14" y="43" class="font-mono" font-size="10" font-weight="700" fill="#f1f5f9">MODEL</text>
+    <rect x="12" y="58" width="10" height="5" fill="#475569"/>
+    <rect x="34" y="58" width="10" height="5" fill="#475569"/>
+    <rect x="56" y="58" width="10" height="5" fill="#475569"/>
+    <rect x="78" y="58" width="10" height="5" fill="#475569"/>
+    <rect x="100" y="58" width="10" height="5" fill="#475569"/>
+    <rect x="122" y="58" width="10" height="5" fill="#475569"/>
+    <rect x="144" y="58" width="10" height="5" fill="#475569"/>
+    <rect x="166" y="58" width="10" height="5" fill="#475569"/>
+    <rect x="0" y="72" width="190" height="38" rx="6" fill="#0f172a" stroke="#334155" stroke-width="1.5"/>
+    <rect x="5" y="77" width="95" height="28" rx="4" fill="#a78bfa" fill-opacity="0.28" stroke="#a78bfa" stroke-width="1.2"/>
+    <text x="14" y="95" class="font-mono" font-size="10" font-weight="700" fill="#f1f5f9">COMPUTE</text>
+    <rect x="12" y="110" width="10" height="5" fill="#475569"/>
+    <rect x="34" y="110" width="10" height="5" fill="#475569"/>
+    <rect x="56" y="110" width="10" height="5" fill="#475569"/>
+    <rect x="78" y="110" width="10" height="5" fill="#475569"/>
+    <rect x="100" y="110" width="10" height="5" fill="#475569"/>
+    <rect x="122" y="110" width="10" height="5" fill="#475569"/>
+    <rect x="144" y="110" width="10" height="5" fill="#475569"/>
+    <rect x="166" y="110" width="10" height="5" fill="#475569"/>
+    <rect x="0" y="124" width="190" height="38" rx="6" fill="#0f172a" stroke="#334155" stroke-width="1.5"/>
+    <rect x="5" y="129" width="60" height="28" rx="4" fill="#10b981" fill-opacity="0.28" stroke="#10b981" stroke-width="1.2"/>
+    <text x="14" y="147" class="font-mono" font-size="10" font-weight="700" fill="#f1f5f9">MEDIA</text>
+    <rect x="12" y="162" width="10" height="5" fill="#475569"/>
+    <rect x="34" y="162" width="10" height="5" fill="#475569"/>
+    <rect x="56" y="162" width="10" height="5" fill="#475569"/>
+    <rect x="78" y="162" width="10" height="5" fill="#475569"/>
+    <rect x="100" y="162" width="10" height="5" fill="#475569"/>
+    <rect x="122" y="162" width="10" height="5" fill="#475569"/>
+    <rect x="144" y="162" width="10" height="5" fill="#475569"/>
+    <rect x="166" y="162" width="10" height="5" fill="#475569"/>
+    <g transform="translate(228, 40)">
+      <path d="M0 0 C-16 -18 -4 -26 0 -46 C10 -30 18 -18 0 0 Z" fill="#f59e0b"/>
+      <path d="M0 -3 C-7 -12 -2 -17 1 -26 C5 -17 8 -11 0 -3 Z" fill="#fde68a"/>
+      <path d="M-13 3 H13 L7 24 H-7 Z" fill="#334155" stroke="#94a3b8" stroke-width="1.2"/>
+      <rect x="-4" y="24" width="8" height="92" rx="3" fill="#475569"/>
+    </g>
+    <text x="0" y="206" class="font-mono" font-size="9.5" font-weight="700" fill="#94a3b8">ONE HOST, ONE MEMORY TORCH</text>
+  </g>
+  <!-- Vertical Divider Line -->
+  <line x1="330" y1="35" x2="330" y2="265" stroke="#334155" stroke-width="1" stroke-dasharray="4 4" opacity="0.4"/>
+
+  <!-- Right Branding & Meta Information (x=360..1160) -->
+  <g transform="translate(360, 0)">
+    <!-- Top Category Badge -->
+    <g transform="translate(0, 48)">
+      <rect width="260" height="24" rx="5" fill="#38bdf8" fill-opacity="0.14" stroke="#38bdf8" stroke-width="1"/>
+      <text x="12" y="16" class="font-mono" font-size="10.5" font-weight="700" letter-spacing="1.2" fill="#38bdf8">MILE201 // MEMORY // SCHEDULING</text>
+    </g>
+
+    <!-- Repository Title -->
+    <text x="0" y="122" class="font-sans" font-size="44" font-weight="800" letter-spacing="-1" fill="url(#title-grad)">201miles-resources</text>
+
+    <!-- English Subtitle / Tagline -->
+    <text x="0" y="158" class="font-sans" font-size="17" font-weight="500" fill="#94a3b8">RAM Distributor &amp; Model Runtime Scheduler for One Host</text>
+
+    <!-- Feature Pills -->
+    <g transform="translate(0, 214)">
+      <g transform="translate(0, 0)"><rect width="160" height="30" rx="15" fill="#0f172a" stroke="#38bdf8" stroke-width="1.2"/><text x="80.0" y="19" class="font-sans" font-size="12" font-weight="600" fill="#f1f5f9" text-anchor="middle">🧠 RAM Arbitration</text></g>
+      <g transform="translate(172, 0)"><rect width="186" height="30" rx="15" fill="#0f172a" stroke="#a78bfa" stroke-width="1.2"/><text x="93.0" y="19" class="font-sans" font-size="12" font-weight="600" fill="#f1f5f9" text-anchor="middle">🎟️ Two-Stage Claiming</text></g>
+      <g transform="translate(370, 0)"><rect width="170" height="30" rx="15" fill="#0f172a" stroke="#10b981" stroke-width="1.2"/><text x="85.0" y="19" class="font-sans" font-size="12" font-weight="600" fill="#f1f5f9" text-anchor="middle">⚖️ 3:1 Fairness Rule</text></g>
+      <g transform="translate(552, 0)"><rect width="170" height="30" rx="15" fill="#0f172a" stroke="#f59e0b" stroke-width="1.2"/><text x="85.0" y="19" class="font-sans" font-size="12" font-weight="600" fill="#f1f5f9" text-anchor="middle">🚦 4 Priority Classes</text></g>
+    </g>
+  </g>
+</svg>
